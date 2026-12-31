@@ -1,0 +1,24 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "name": "Debug fzf-ql-preview",
+            "target": "fzf-ql-preview",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug fzf-ql-preview"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "name": "Release fzf-ql-preview",
+            "target": "fzf-ql-preview",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release fzf-ql-preview"
+        }
+    ]
+}

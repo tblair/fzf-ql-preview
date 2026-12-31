@@ -1,0 +1,99 @@
+# Build and release tasks. Swift comes from Xcode or its command line tools.
+#
+#   mise run build     — debug build
+#   mise run test      — unit tests
+#   mise run package   — build and sign dist/fzf-ql-preview for Apple silicon and Intel
+#   mise run archive   — zip the packaged program, as a release ships it
+#   mise run notarize  — package for release, then have Apple notarize it
+#   mise run release   — publish the version in Version.swift as a GitHub release
+
+[tasks.build]
+description = "Build for debugging"
+run = "swift build"
+
+[tasks.test]
+description = "Run the unit tests"
+run = "swift test"
+
+# Set FZF_QL_PREVIEW_SIGN_IDENTITY to sign with something else; "-" needs no certificate.
+[tasks.package]
+description = "Build and sign a universal binary in dist/"
+run = '''
+set -eu
+TIMESTAMP=--timestamp=none
+if [ -n "${FZF_QL_PREVIEW_RELEASE_BUILD:-}" ]; then TIMESTAMP=--timestamp; fi
+
+swift build -c release --arch arm64 --arch x86_64
+BIN=$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)
+rm -rf dist
+mkdir dist
+cp "$BIN/fzf-ql-preview" dist/fzf-ql-preview
+codesign --force --options runtime "$TIMESTAMP" \
+    --sign "${FZF_QL_PREVIEW_SIGN_IDENTITY:-Developer ID Application}" dist/fzf-ql-preview
+codesign --verify --strict dist/fzf-ql-preview
+lipo -archs dist/fzf-ql-preview
+'''
+
+[tasks.archive]
+description = "Zip the packaged program"
+run = '''
+set -eu
+VERSION=$(dist/fzf-ql-preview --version)
+NAME="fzf-ql-preview-$VERSION-macos-universal.zip"
+STAGE=$(mktemp -d)
+trap 'rm -rf "$STAGE"' EXIT
+
+cp dist/fzf-ql-preview README.md LICENSE THIRD_PARTY_LICENSES "$STAGE/"
+rm -f dist/*.zip dist/SHA256SUMS
+ditto -c -k --norsrc "$STAGE" "dist/$NAME"
+(cd dist && shasum -a 256 "$NAME" > SHA256SUMS)
+echo "Created dist/$NAME"
+'''
+
+# Uses credentials saved once in the keychain with
+#   xcrun notarytool store-credentials fzf-ql-preview-notary
+# or another profile named by FZF_QL_PREVIEW_NOTARY_PROFILE. A bare program cannot carry the
+# notarization ticket, so macOS looks it up online.
+[tasks.notarize]
+description = "Package for release, then notarize"
+run = '''
+set -eu
+PROFILE="${FZF_QL_PREVIEW_NOTARY_PROFILE:-fzf-ql-preview-notary}"
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+FZF_QL_PREVIEW_RELEASE_BUILD=1 mise run package
+ditto -c -k dist/fzf-ql-preview "$WORK/submit.zip"
+xcrun notarytool submit "$WORK/submit.zip" --keychain-profile "$PROFILE" --wait \
+    --output-format json > "$WORK/result.json"
+STATUS=$(plutil -extract status raw -o - "$WORK/result.json")
+ID=$(plutil -extract id raw -o - "$WORK/result.json")
+if [ "$STATUS" != "Accepted" ]; then
+    echo "Notarization finished as '$STATUS' (submission $ID). Apple's log:" >&2
+    xcrun notarytool log "$ID" --keychain-profile "$PROFILE" >&2 || true
+    exit 1
+fi
+'''
+
+# Never pushes. It releases the commit already on GitHub, so what is published can be rebuilt
+# from public source.
+[tasks.release]
+description = "Publish a GitHub release"
+run = '''
+set -eu
+fail() { echo "Cannot release: $1" >&2; exit 1; }
+VERSION=$(sed -n 's/.*fzfQLPreviewVersion = "\(.*\)"/\1/p' Sources/PreviewCore/Version.swift)
+TAG="v$VERSION"
+
+[ -z "$(git status --porcelain)" ] || fail "there are uncommitted changes"
+[ "$(git branch --show-current)" = main ] || fail "not on main"
+REMOTE=$(git ls-remote origin refs/heads/main | cut -f1)
+[ "$REMOTE" = "$(git rev-parse HEAD)" ] || fail "main on GitHub differs from this commit; push or pull first"
+[ -z "$(git ls-remote origin "refs/tags/$TAG")" ] || fail "$TAG already exists; raise the version in Version.swift"
+
+mise run test
+mise run notarize
+mise run archive
+gh release create "$TAG" dist/*.zip dist/SHA256SUMS \
+    --target "$REMOTE" --title "$TAG" --generate-notes
+'''
